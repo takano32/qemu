@@ -754,8 +754,34 @@ static bool restore_sigcontext(CPUX86State *env, struct target_sigcontext *sc)
     env->eip = tswapl(sc->rip);
 #endif
 
-    cpu_x86_load_seg(env, R_CS, lduw_le_p(&sc->cs) | 3);
-    cpu_x86_load_seg(env, R_SS, lduw_le_p(&sc->ss) | 3);
+    /*
+     * セグメントセレクタを検証してからロードする。
+     *
+     * cpu_x86_load_seg() は保護モードでは helper_load_seg() を呼び、不正な
+     * セレクタに対して #GP を発生させたうえで cpu_loop_exit_restore() で
+     * longjmp する。syscall ハンドラ（do_rt_sigreturn）の途中から longjmp
+     * すると、cpu_exec_longjmp_cleanup() の
+     *     g_assert(cpu == current_cpu)
+     * に引っかかって qemu 本体が abort する。
+     *
+     * これはゲストが自分でシグナルフレームを組んで rt_sigreturn を呼ぶ
+     * SROP（sigreturn-oriented programming）で簡単に踏める。カーネルは
+     * 不正なフレームを badframe として扱い、ゲストに SIGSEGV を返すだけ
+     * なので、qemu も同じ挙動に合わせる（= エミュレータを巻き込まない）。
+     */
+    {
+        uint16_t cs = lduw_le_p(&sc->cs) | 3;
+        uint16_t ss = lduw_le_p(&sc->ss) | 3;
+
+        g_printerr("DEBUG cs=%#x ss=%#x seg_cs=%#x seg_ss=%#x\n",
+                   cs, ss, env->segs[R_CS].selector, env->segs[R_SS].selector);
+        if (cs != (env->segs[R_CS].selector | 3) ||
+            ss != (env->segs[R_SS].selector | 3)) {
+            return false;
+        }
+        cpu_x86_load_seg(env, R_CS, cs);
+        cpu_x86_load_seg(env, R_SS, ss);
+    }
 
     tmpflags = tswapl(sc->eflags);
     env->eflags = (env->eflags & ~0x40DD5) | (tmpflags & 0x40DD5);
